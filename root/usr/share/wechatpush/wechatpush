@@ -33,7 +33,9 @@ wait_and_cat() {
 	for file in "$output_dir"/*; do
 		local variable_name=$(basename "$file")
 		local variable_value=$(cat "$file")
-		eval "${variable_name}='${variable_value}'"
+		# 用 printf -v 代替 eval：内容含单引号（设备名、SSID）时不会破坏赋值
+		[[ "$variable_name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+		printf -v "$variable_name" '%s' "$variable_value"
 	done
 	if [ ! -f "${dir}/send_pid" ]; then
 		rm "$output_dir"/*
@@ -84,6 +86,7 @@ read_config() {
 	devices_json="${dir}/devices.json"
 	tmp_devices_json="${dir}/devices.json.tmp"
 	tempjsonpath="${dir}/temp.json"
+	sta_hist="${dir}/sta_hist"
 	ip_blacklist_path="/usr/share/wechatpush/api/ip_blacklist"
 	oui_base="${dir}/oui_base.txt"
 	[ -z "$debuglevel" ] && logfile="/dev/null" || logfile="${dir}/wechatpush.log"
@@ -135,7 +138,9 @@ get_signal_dbm() {
 
 	for device in /sys/class/net/*; do
 		device=$(basename "$device")
-		[ -d "/sys/class/net/$device/wireless" ] || continue
+		# 部分内核（如 ipq807x 的 NSS 固件）只为无线网卡创建 phy80211 链接，
+		# 没有 wireless 目录，仅判断 wireless 会跳过全部无线网卡、取不到信号强度。
+		[ -e "/sys/class/net/$device/wireless" ] || [ -e "/sys/class/net/$device/phy80211" ] || continue
 		iwinfo "$device" info >/dev/null 2>&1 || continue
 
 		wxjk_dbm=$(iwinfo "$device" assoclist 2>/dev/null | awk -v mac="$mac" '
@@ -159,10 +164,113 @@ get_signal_dbm() {
 	return 1
 }
 
+# 采样所有无线客户端的信号，追加到 ${sta_hist}（epoch mac dbm）
+# 断开时 STA 条目往往已被驱动删除，只能靠这里的历史判定"断开方式"
+sample_signal_history() {
+	[ -z "$sta_hist" ] && return
+	local now=$(date +%s)
+	local tmp="${sta_hist}.tmp"
+	local d
+	: >"$tmp"
+	for d in /sys/class/net/*; do
+		d=$(basename "$d")
+		[ -e "/sys/class/net/$d/wireless" ] || [ -e "/sys/class/net/$d/phy80211" ] || continue
+		iwinfo "$d" assoclist 2>/dev/null | awk -v now="$now" '
+			{
+				line = tolower($0)
+				if (length($1) != 17 || !index($1, ":")) next
+				if (!match(line, /-?[0-9]+[[:space:]]*dbm/)) next
+				v = substr(line, RSTART, RLENGTH); gsub(/[[:space:]]*dbm/, "", v)
+				print now, tolower($1), v
+			}' >>"$tmp"
+	done
+	[ -s "$tmp" ] && cat "$tmp" >>"$sta_hist"
+	rm -f "$tmp"
+	# 只保留 30 分钟，每 5 分钟整理一次，避免每轮都重写整个文件
+	if [ -z "$last_hist_prune" ] || [ $((now - last_hist_prune)) -ge 300 ]; then
+		awk -v now="$now" '$1 > now - 1800' "$sta_hist" >"${sta_hist}.new" 2>/dev/null && mv "${sta_hist}.new" "$sta_hist"
+		last_hist_prune=$now
+	fi
+}
+
+# 单台补采：ping 刚失败时调用，趁条目可能还没被删（多线程下只做单行追加，避免写竞争）
+record_signal_once() {
+	local mac="$1"
+	[ -z "$mac" ] && return
+	[ -z "$sta_hist" ] && return
+	local now=$(date +%s)
+	local d v
+	for d in /sys/class/net/*; do
+		d=$(basename "$d")
+		[ -e "/sys/class/net/$d/wireless" ] || [ -e "/sys/class/net/$d/phy80211" ] || continue
+		v=$(iwinfo "$d" assoclist 2>/dev/null | awk -v mac="$mac" '
+			{
+				line = tolower($0)
+				if (index(line, tolower(mac)) != 1) next
+				if (!match(line, /-?[0-9]+[[:space:]]*dbm/)) next
+				v = substr(line, RSTART, RLENGTH); gsub(/[[:space:]]*dbm/, "", v)
+				print v; exit
+			}')
+		[ -n "$v" ] && echo "$now $mac $v" >>"$sta_hist" && return
+	done
+}
+
+# 取某 MAC 最近 N 秒的采样统计：样本数 末次 下降量（下降量为负表示信号变好）
+get_signal_stats() {
+	local mac="$1"
+	local win="${2:-90}"
+	[ -f "$sta_hist" ] || {
+		echo "0 0 0"
+		return
+	}
+	awk -v m="$mac" -v now="$(date +%s)" -v win="$win" '
+		tolower($2) == tolower(m) && $3 ~ /^-?[0-9]+$/ && $1 > now - win {
+			n++
+			if (n == 1) first = $3
+			last = $3
+		}
+		END {
+			if (n == 0) { print "0 0 0"; exit }
+			printf "%d %d %d\n", n, last, first - last
+		}' "$sta_hist"
+}
+
+# 断开方式判定：$1=样本数 $2=末次 $3=下降量（正数=信号变差）
+classify_disconnect() {
+	local n="${1:-0}"
+	local last="${2:-0}"
+	local drop="${3:-0}"
+
+	[ "$n" -le 0 ] && return
+
+	# 采样太少时只看绝对值
+	if [ "$n" -lt 3 ]; then
+		if [ "$last" -le -70 ]; then
+			translate "Walked away"
+		elif [ "$last" -ge -60 ]; then
+			translate "Manual disconnect"
+		else
+			translate "Unclear"
+		fi
+		return
+	fi
+
+	# 末次 ≤-70 或累计掉 15 dB 以上 → 远离；≥-68 且没明显衰减（≤8 dB）→ 主动；中间留给"不确定"
+	if [ "$last" -le -70 ] || [ "$drop" -ge 15 ]; then
+		translate "Walked away"
+	elif [ "$last" -ge -68 ] && [ "$drop" -le 8 ]; then
+		translate "Manual disconnect"
+	else
+		translate "Unclear"
+	fi
+}
+
 # 初始化
 init() {
 	# 检测程序开关
 	enable_detection
+	# 清空上次运行留下的信号采样
+	[ -n "$sta_hist" ] && : >"$sta_hist"
 	[ -f "$logfile" ] && local logrow=$(grep -c "" "$logfile") || local logrow="0"
 	[ "$logrow" -ne 0 ] && echo "---------------------------------------------------------------------------------------" >>${logfile}
 	log_change "[INFO] $(translate "Start running...")"
@@ -372,6 +480,9 @@ main() {
 		deltemp
 		usage update
 
+		# 采样无线客户端信号，供离线推送判定"断开方式"
+		sample_signal_history
+
 		# 网络状态与 IP 变动
 		if [ "$get_ipv4_mode" -ne "0" ] || [ "$get_ipv6_mode" -ne "0" ]; then
 			check_connect
@@ -537,9 +648,10 @@ file_date() {
 # 流量数据单位换算
 bytes_for_humans() {
 	[ -z "$1" ] && return
-	[ "$1" -gt 1073741824 ] && echo "$(awk 'BEGIN{printf "%.2f\n",'$1'/'1073741824'}') GB" && return
-	[ "$1" -gt 1048576 ] && echo "$(awk 'BEGIN{printf "%.2f\n",'$1'/'1048576'}') MB" && return
-	[ "$1" -gt 1024 ] && echo "$(awk 'BEGIN{printf "%.2f\n",'$1'/'1024'}') KB" && return
+	[[ "$1" =~ ^-?[0-9]+$ ]] || { echo "${1} bytes"; return; }
+	[ "$1" -ge 1073741824 ] && awk -v n="$1" 'BEGIN{printf "%.2f GB\n", n/1073741824}' && return
+	[ "$1" -ge 1048576 ] && awk -v n="$1" 'BEGIN{printf "%.2f MB\n", n/1048576}' && return
+	[ "$1" -ge 1024 ] && awk -v n="$1" 'BEGIN{printf "%.2f KB\n", n/1024}' && return
 	echo "${1} bytes"
 }
 
@@ -625,20 +737,26 @@ cut_str() {
 	echo "$result"
 }
 
-# 翻译
+# 翻译缓存：同一条文案只启动一次 lua，避免每次推送重复加载 luci.i18n
+declare -A _wechatpush_i18n_cache=()
+
 translate() {
 	local template="$1"
 	shift  # 移出第一个参数，剩余参数作为变量
-	
-	# 获取基础翻译
-	
-	local lua_script=$(cat <<LUA
+
+	local translated="${_wechatpush_i18n_cache["$template"]-}"
+	if [ -z "$translated" ]; then
+		local lua_script=$(cat <<LUA
 	require "luci.i18n".setlanguage("$lang")
 	print(require "luci.i18n".translate([==[$template]==]))
 LUA
-	)
-	local translated=$(lua -e "$lua_script")
-	
+		)
+		translated=$(lua -e "$lua_script" 2>/dev/null)
+		# lua 或语言包缺失时退回原文，避免推送内容变成空白
+		[ -z "$translated" ] && translated="$template"
+		_wechatpush_i18n_cache["$template"]="$translated"
+	fi
+
 	# 如果有额外参数则进行格式化
 	if [ $# -gt 0 ]; then
 		printf "$translated" "$@"
@@ -676,17 +794,32 @@ network_restart() {
 # 文件锁
 LockFile() {
 	local fd=200
+	local lock_dir="${lock_file}.d"
+	local waited=0
 
 	if [ "$1" = "lock" ]; then
-		eval "exec $fd>$lock_file"
-		flock -n $fd
-		if [ $? -ne 0 ]; then
+		if command -v flock >/dev/null 2>&1; then
+			eval "exec $fd>$lock_file" 2>/dev/null
+			# 最多等待 30 秒，避免 fd 异常时永久卡死
 			while ! flock -n $fd; do
 				sleep 1
+				waited=$((waited + 1))
+				[ "$waited" -ge 30 ] && break
+			done
+		else
+			# 目标系统没有 flock 时退化为 mkdir 原子锁
+			while ! mkdir "$lock_dir" 2>/dev/null; do
+				sleep 1
+				waited=$((waited + 1))
+				[ "$waited" -ge 30 ] && rmdir "$lock_dir" 2>/dev/null && mkdir "$lock_dir" 2>/dev/null && break
 			done
 		fi
 	elif [ "$1" = "unlock" ]; then
-		eval "exec $fd>&-"
+		if command -v flock >/dev/null 2>&1; then
+			eval "exec $fd>&-" 2>/dev/null
+		else
+			rmdir "$lock_dir" 2>/dev/null
+		fi
 	fi
 }
 
@@ -2014,6 +2147,8 @@ down() {
 
 	# 离线，置入待验证区
 	if [ "$ping_online" -eq "1" ]; then
+		# 趁 STA 条目可能还在，补采一次信号（最后机会）
+		record_signal_once "$mac"
 		# 修改为 unknown
 		if jq -e --arg ip "$ip" '.devices[] | select(.ip == $ip and .status == "online") | .ip' "$devices_json" >/dev/null; then
 			jq --arg ip "$ip" '.devices |= map(if .ip == $ip then .status = "unknown" else . end)' "$devices_json" >"$tmp_devices_json" && mv "$tmp_devices_json" "$devices_json"
@@ -2248,7 +2383,7 @@ get_client_usage() {
 				local time1=$(time_for_humans $(expr ${time1} - ${time_up}))
 				
 				if [ -z "$title" ]; then
-					title=$(translate "%s abnormal traffic" "$name")
+					title=$(translate "%s abnormal traffic" "$ip_name")
 					local content_title="${str_splitline}${str_title_start}$(translate "Device abnormal traffic")${str_title_end}"
 				elif echo "$title" | grep -q "$(translate "abnormal traffic")"; then
 					title="${ip_name} ${title}"
@@ -3180,12 +3315,29 @@ ${str_linefeed}${str_tab} - $(translate "Client IP:")${str_space}${str_space}${s
 ${str_linefeed}${str_tab} - $(translate "Client MAC:")${str_space}${str_space}${str_space}${str_space}${mac}${ip_total}\
 ${str_linefeed}${str_tab} - $(translate "Uptime:")${str_space}${str_space}${str_space}${str_space}${time1}"
 
-		local down_dbm=$(get_signal_dbm "$mac")
+		# 断开方式与信号：优先用断开前的采样（贴近断开时刻），取不到再读当前关联表
+		local down_stats=$(get_signal_stats "$mac" 90)
+		[ "$(echo "$down_stats" | awk '{print $1}')" -eq 0 ] && down_stats=$(get_signal_stats "$mac" 1800)
+		local down_n=$(echo "$down_stats" | awk '{print $1}')
+		local down_last=$(echo "$down_stats" | awk '{print $2}')
+		local down_drop=$(echo "$down_stats" | awk '{print $3}')
+
+		# 先历史后现读：现读可能已被重连后的新值污染
+		local down_dbm=""
+		[ "${down_n:-0}" -gt 0 ] && down_dbm="$down_last"
+		[ -z "$down_dbm" ] && down_dbm=$(get_signal_dbm "$mac")
+
+		local down_way=""
+		[ "${down_n:-0}" -gt 0 ] && down_way=$(classify_disconnect "$down_n" "$down_last" "$down_drop")
+
+		[ -n "$down_way" ] && content="${content}\
+${str_linefeed}${str_tab} - $(translate "Disconnect Reason:")${str_space}${str_space}${down_way}"
 		[ -n "$down_dbm" ] && content="${content}\
-${str_linefeed}${str_tab} - $(translate "Signal Strength:")${str_space}${str_space}${down_dbm} dBm"
+${str_linefeed}${str_tab} - $(translate "Signal Strength:")${str_space}${str_space}${down_dbm}"
 
 		local down_log=$(translate "Device %s %s disconnected" "$name" "$ip")
 		[ -n "$down_dbm" ] && down_log="${down_log} dbm:${down_dbm}"
+		[ -n "$down_way" ] && down_log="${down_log} ${down_way}"
 		log_change "${disturb_text} ${down_log}"
 		
 	done

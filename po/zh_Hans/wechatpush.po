@@ -1371,7 +1371,19 @@ msgid "Download Traffic:"
 msgstr "下载流量："
 
 msgid "Signal Strength:"
-msgstr "dBm："
+msgstr "信号强度："
+
+msgid "Disconnect Reason:"
+msgstr "断开方式："
+
+msgid "Walked away"
+msgstr "远离断开"
+
+msgid "Manual disconnect"
+msgstr "主动断开"
+
+msgid "Unclear"
+msgstr "不确定"
 
 msgid "Whitelist add failed, IP format error"
 msgstr "白名单添加失败，IP 格式错误"
