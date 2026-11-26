@@ -1,0 +1,10 @@
+# 统一按 LF 存储与检出，避免 Windows 下 checkout 后脚本带 CR，
+# 上传到设备执行时报错：$'\r': command not found
+* text=auto eol=lf
+
+# 二进制文件不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
